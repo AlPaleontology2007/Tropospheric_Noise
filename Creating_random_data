@@ -1,0 +1,455 @@
+"""
+tropo_noise_generator.py
+========================
+Standalone synthetic tropospheric noise generator for InSAR ML training data.
+
+Generates two components of tropospheric noise:
+  1. Turbulent  – isotropic fractal noise via power-law PSD (troposim.turbulence)
+  2. Stratified – elevation-correlated delay via power-law DEM scaling (troposim.stratified)
+
+Each SAR date draws INDEPENDENT random PSD parameters so that the training
+set contains diverse noise realisations (important for generalisation).
+
+Deformation signal is intentionally NOT added here; plug it in later via:
+    total_igram = tropo_noise + defo_signal
+
+Author: adapted from troposim library by Scott Staniewicz
+"""
+
+import numpy as np
+import matplotlib.pyplot as plt
+import matplotlib.gridspec as gridspec
+from matplotlib.colors import TwoSlopeNorm
+
+# ──────────────────────────────────────────────────────────────────────────────
+# CONFIGURATION
+# ──────────────────────────────────────────────────────────────────────────────
+
+SHAPE       = (300, 300)
+RESOLUTION  = 80.0              # metres per pixel (Sentinel-1 IW multilooked)
+N_DATES     = 9
+SEED        = 41                # master seed; set None for fully random runs
+
+# ── Turbulence PSD priors ─────────────────────────────────────────────────────
+# beta drawn per date from Uniform(BETA_MIN, BETA_MAX)
+#   2.0 → fine-scale noise   |   3.3 → long-range "blobs"
+#   Kolmogorov: 8/3 ≈ 2.67
+BETA_MIN   = 2.0
+BETA_MAX   = 3.3
+
+# p0 (PSD amplitude at freq0) drawn from LogNormal so it's always positive
+# LogNormal(mu, sigma) in log-space → mean ≈ exp(mu + sigma²/2)
+P0_LOG_MU  = np.log(10.0)      # centres around p0 ≈ 10 m²/(cycle/m)²
+P0_LOG_SIG = 0.6               # ±1 order of magnitude spread
+
+FREQ0 = 1e-4                   # reference spatial frequency [cycle/m]
+
+# ── Stratified delay priors ───────────────────────────────────────────────────
+# K drawn per date from Laplace(0, K_SCALE)  [rad / m^alpha]
+K_SCALE         = 5e-6
+# h0 drawn from Normal(H0_MEAN, H0_STD)  [m]
+H0_MEAN, H0_STD = 7000, 300
+# alpha drawn from Normal(ALPHA_MEAN, ALPHA_STD)
+ALPHA_MEAN, ALPHA_STD = 1.4, 0.2
+
+# ── Sentinel-1 constants ──────────────────────────────────────────────────────
+WAVELENGTH = 0.0554657         # C-band [m]
+INC_DEG    = 38.0
+AZ_DEG     = -13.0
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# PARAMETER SAMPLING
+# ──────────────────────────────────────────────────────────────────────────────
+
+def sample_turbulence_params(n, rng):
+    """
+    Draw n independent sets of (beta, p0) for turbulence simulation.
+
+    beta  ~ Uniform(BETA_MIN, BETA_MAX)   – PSD slope
+    p0    ~ LogNormal(P0_LOG_MU, P0_LOG_SIG) – PSD amplitude
+
+    Returns
+    -------
+    betas : ndarray (n,)   – negative slopes ready for troposim
+    p0s   : ndarray (n,)
+    """
+    betas = rng.uniform(BETA_MIN, BETA_MAX, size=n)
+    p0s   = rng.lognormal(mean=P0_LOG_MU, sigma=P0_LOG_SIG, size=n)
+    return betas, p0s
+
+
+def sample_stratified_params(n, rng):
+    """
+    Draw n independent sets of (K, h0, alpha) for stratified delay.
+
+    K     ~ Laplace(0, K_SCALE)
+    h0    ~ Normal(H0_MEAN, H0_STD)
+    alpha ~ Normal(ALPHA_MEAN, ALPHA_STD)
+
+    Returns
+    -------
+    Ks, h0s, alphas : each ndarray (n,)
+    """
+    Ks     = rng.laplace(loc=0.0,       scale=K_SCALE,    size=n)
+    h0s    = rng.normal( loc=H0_MEAN,   scale=H0_STD,     size=n)
+    alphas = rng.normal( loc=ALPHA_MEAN, scale=ALPHA_STD, size=n)
+    # alpha must be positive
+    alphas = np.clip(alphas, 0.5, 3.0)
+    # h0 must exceed any DEM point
+    return Ks, h0s, alphas
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# SYNTHETIC DEM
+# ──────────────────────────────────────────────────────────────────────────────
+
+def make_synthetic_dem(shape, base_elev=1200.0, relief=400.0, rng=None):
+    """
+    Smooth low-frequency DEM + small noise.
+    Delaware Basin: ~900–1500 m, modest relief.
+    Replace with: import rasterio; dem = rasterio.open("dem.tif").read(1)
+    """
+    if rng is None:
+        rng = np.random.default_rng()
+    rows, cols = shape
+    y = np.linspace(0, 1, rows)[:, None]
+    x = np.linspace(0, 1, cols)[None, :]
+    smooth = base_elev + relief * (0.4 * np.sin(np.pi * y) + 0.3 * np.cos(np.pi * x))
+    noise  = rng.standard_normal(shape) * (relief * 0.05)
+    return (smooth + noise).astype(np.float32)
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# TURBULENT NOISE  (randomised per date)
+# ──────────────────────────────────────────────────────────────────────────────
+
+def generate_turbulence(shape, n_dates, resolution, rng, freq0=FREQ0):
+    """
+    Simulate n_dates turbulent delay maps [metres].
+    beta and p0 are drawn independently per date from their priors.
+    """
+    from troposim import turbulence
+
+    betas, p0s = sample_turbulence_params(n_dates, rng)
+
+    print(f"[turbulence] simulating {n_dates}×{shape}  "
+          f"β ∈ [{betas.min():.2f}, {betas.max():.2f}]  "
+          f"p0 ∈ [{p0s.min():.1f}, {p0s.max():.1f}]")
+
+    # troposim accepts per-image beta and p0 arrays directly
+    stack = turbulence.simulate(
+        shape      = (n_dates, *shape),
+        beta       = betas,
+        resolution = resolution,
+        p0         = p0s,
+        freq0      = freq0,
+        seed       = int(rng.integers(0, 2**31)),
+    )
+    print(f"  → range: [{stack.min()*100:.2f}, {stack.max()*100:.2f}] cm")
+    return stack, betas, p0s        # metres
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# STRATIFIED NOISE  (randomised per date)
+# ──────────────────────────────────────────────────────────────────────────────
+
+def generate_stratified(dem, n_dates, rng):
+    """
+    Simulate n_dates stratified delay maps [radians].
+    K, h0, alpha are drawn independently per date from their priors.
+    """
+    from troposim import stratified
+
+    Ks, h0s, alphas = sample_stratified_params(n_dates, rng)
+
+    # h0 must be above the DEM everywhere
+    dem_max = float(dem.max())
+    h0s     = np.maximum(h0s, dem_max + 200)
+
+    print(f"[stratified] simulating {n_dates} maps  "
+          f"K ∈ [{Ks.min():.1e}, {Ks.max():.1e}]  "
+          f"α ∈ [{alphas.min():.2f}, {alphas.max():.2f}]")
+
+    delay_rad = stratified.simulate(
+        dem,
+        K_params    = {"mean": 0.0,       "sigma": K_SCALE,    "shape": (n_dates,)},
+        h0_params   = {"mean": H0_MEAN,   "sigma": H0_STD,     "shape": (n_dates,)},
+        alpha_params= {"mean": ALPHA_MEAN,"sigma": ALPHA_STD,  "shape": (n_dates,)},
+    )
+    # Override the internally sampled params with ours for reproducibility
+    # (troposim.stratified.simulate re-samples internally; we patch the output
+    #  by recomputing directly to honour our rng-controlled draws)
+    delay_rad = _recompute_stratified(dem, Ks, h0s, alphas)
+
+    print(f"  → range: [{delay_rad.min():.3f}, {delay_rad.max():.3f}] rad")
+    return delay_rad, Ks, h0s, alphas
+
+
+def _recompute_stratified(dem, Ks, h0s, alphas):
+    """
+    Re-derive stratified delay using our own K/h0/alpha samples.
+    delay[i] = K[i] * (h0[i] - dem)^alpha[i], zero-meaned.
+    """
+    n = len(Ks)
+    out = np.zeros((n, *dem.shape), dtype=np.float32)
+    for i in range(n):
+        dh = h0s[i] - dem                    # always positive after clipping
+        layer = Ks[i] * dh ** alphas[i]
+        layer -= layer.mean()
+        out[i] = layer
+    return out
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# UNIT CONVERSIONS
+# ──────────────────────────────────────────────────────────────────────────────
+
+def rad_to_metres(delay_rad, wavelength=WAVELENGTH):
+    return delay_rad * wavelength / (4 * np.pi)
+
+def metres_to_cm(arr):
+    return arr * 100.0
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# INTERFEROGRAM FORMATION
+# ──────────────────────────────────────────────────────────────────────────────
+
+def form_interferograms(stack_m, repeat_days=12):
+    igrams     = np.diff(stack_m, axis=0)
+    t_baselines = [repeat_days] * igrams.shape[0]
+    return igrams, t_baselines
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# VISUALISATION
+# ──────────────────────────────────────────────────────────────────────────────
+
+def plot_noise_components(dem, turb_cm, strat_cm, total_cm,
+                          betas, p0s, Ks, alphas, n_show=3, seed=42):
+    rng_v = np.random.default_rng(seed)
+    idxs  = np.sort(rng_v.choice(turb_cm.shape[0],
+                                  size=min(n_show, turb_cm.shape[0]),
+                                  replace=False))
+
+    fig = plt.figure(figsize=(4 + 3.5 * n_show, 14), facecolor="#0d1117")
+    gs  = gridspec.GridSpec(4, n_show + 1, figure=fig,
+                            hspace=0.38, wspace=0.06,
+                            width_ratios=[1.3] + [1]*n_show)
+    cbar_kw = dict(fraction=0.046, pad=0.04, shrink=0.88)
+
+    # DEM row
+    ax_dem = fig.add_subplot(gs[0, :])
+    im_dem = ax_dem.imshow(dem, cmap="terrain", aspect="auto")
+    cb = fig.colorbar(im_dem, ax=ax_dem, **cbar_kw)
+    cb.set_label("Elevation [m]", color="#8b949e")
+    _style_cbar(cb)
+    ax_dem.set_title("Synthetic DEM  (Delaware Basin proxy)",
+                     color="#e6edf3", fontsize=11, fontweight="bold")
+    ax_dem.axis("off")
+
+    def _row(row_idx, data_stack, label, cmap):
+        vals = data_stack[idxs]
+        vm   = np.nanpercentile(np.abs(vals), 98)
+        norm = TwoSlopeNorm(vmin=-vm, vcenter=0, vmax=vm)
+
+        for ci, (di, data) in enumerate(zip(idxs, vals)):
+            ax = fig.add_subplot(gs[row_idx, ci + 1])
+            im = ax.imshow(data, cmap=cmap, norm=norm, aspect="auto")
+            ax.axis("off")
+            ax.set_facecolor("#0d1117")
+            # per-date sampled params in subtitle
+            if row_idx == 1:
+                sub = f"β={betas[di]:.2f}  p0={p0s[di]:.0f}"
+            elif row_idx == 2:
+                sub = f"K={Ks[di]:.1e}  α={alphas[di]:.2f}"
+            else:
+                sub = f"Date {di + 1}"
+            ax.set_title(sub, color="#8b949e", fontsize=8)
+            if ci == len(idxs) - 1:
+                cb2 = fig.colorbar(im, ax=ax, **cbar_kw)
+                cb2.set_label("cm", color="#8b949e", fontsize=8)
+                _style_cbar(cb2)
+
+        ax_lbl = fig.add_subplot(gs[row_idx, 0])
+        ax_lbl.axis("off")
+        ax_lbl.set_facecolor("#0d1117")
+        ax_lbl.text(0.5, 0.5, label, transform=ax_lbl.transAxes,
+                    ha="center", va="center", color="#e6edf3",
+                    fontweight="bold", fontsize=10)
+
+    _row(1, turb_cm,  "Turbulent\ndelay",    "RdBu_r")
+    _row(2, strat_cm, "Stratified\ndelay",   "PRGn")
+    _row(3, total_cm, "Total\ntroposphere",  "RdBu_r")
+
+    for ax in fig.axes:
+        ax.set_facecolor("#0d1117")
+    fig.patch.set_facecolor("#0d1117")
+    fig.suptitle("Synthetic Tropospheric Noise  ·  Sentinel-1 Delaware Basin\n"
+                 f"β ~ U({BETA_MIN}, {BETA_MAX})   "
+                 f"p0 ~ LogN(μ={P0_LOG_MU:.1f}, σ={P0_LOG_SIG})   "
+                 f"K ~ Laplace(0, {K_SCALE:.0e})",
+                 color="#8b949e", fontsize=9, y=1.01)
+    plt.savefig("/mnt/user-data/outputs/tropo_noise.png",
+                dpi=150, bbox_inches="tight", facecolor=fig.get_facecolor())
+    print("Saved → tropo_noise.png")
+    return fig
+
+
+def plot_param_distributions(betas, p0s, Ks, alphas):
+    """Visualise the drawn parameter distributions across all dates."""
+    fig, axes = plt.subplots(1, 4, figsize=(14, 3.5), facecolor="#0d1117")
+    pairs = [
+        (betas,  r"β (PSD slope)",        "#58a6ff",  None),
+        (p0s,    r"$p_0$ (PSD amplitude)", "#3fb950",  None),
+        (np.abs(Ks)*1e6, r"|K| × 10⁻⁶ [rad/m^α]","#d29922", None),
+        (alphas, r"α (height power)",     "#bc8cff",   None),
+    ]
+    for ax, (vals, lbl, clr, _) in zip(axes, pairs):
+        ax.set_facecolor("#161b22")
+        ax.tick_params(colors="#8b949e", labelsize=8)
+        for sp in ax.spines.values():
+            sp.set_edgecolor("#30363d")
+        ax.hist(vals, bins=max(5, len(vals)//3), color=clr, alpha=0.85,
+                edgecolor="#0d1117", linewidth=0.5)
+        ax.set_title(lbl, color="#e6edf3", fontsize=9)
+        ax.set_ylabel("count", color="#8b949e", fontsize=8)
+        # vertical line at mean
+        ax.axvline(vals.mean(), color="white", linewidth=1.2, linestyle="--", alpha=0.7)
+    fig.patch.set_facecolor("#0d1117")
+    fig.suptitle(f"Sampled parameter distributions  (N={len(betas)} dates)",
+                 color="#e6edf3", fontsize=11, fontweight="bold")
+    plt.tight_layout()
+    plt.savefig("/mnt/user-data/outputs/param_distributions.png",
+                dpi=150, bbox_inches="tight", facecolor=fig.get_facecolor())
+    print("Saved → param_distributions.png")
+    return fig
+
+
+def plot_psd_check(turb_m, betas, p0s, resolution, freq0=FREQ0):
+    """PSD of first 3 realisations overlaid — checks slope diversity."""
+    from troposim import turbulence as trb
+    from troposim import plotting
+
+    n_check = min(3, turb_m.shape[0])
+    colors  = ["#58a6ff", "#3fb950", "#d29922"]
+    fig, axes = plt.subplots(1, 2, figsize=(10, 4), facecolor="#0d1117")
+    for ax in axes:
+        ax.set_facecolor("#161b22")
+        ax.tick_params(colors="#8b949e")
+        for sp in ax.spines.values():
+            sp.set_edgecolor("#30363d")
+
+    for i in range(n_check):
+        psd_obj = trb.Psd.from_image(turb_m[i], resolution=resolution,
+                                      freq0=freq0, crop=True)
+        plotting.plot_psd(
+            turb_m[i], freq=psd_obj.freq, psd1d=psd_obj.psd1d,
+            axes=axes, freq0=freq0, color=colors[i],
+            label=f"Date {i+1}  β={betas[i]:.2f}  p0={p0s[i]:.0f}",
+        )
+    axes[0].set_title("Turbulent delay maps", color="#e6edf3")
+    axes[1].set_title("Radially-averaged PSD", color="#e6edf3")
+    for ax in axes:
+        ax.xaxis.label.set_color("#8b949e")
+        ax.yaxis.label.set_color("#8b949e")
+    axes[1].legend(facecolor="#161b22", labelcolor="#e6edf3", fontsize=8)
+    plt.tight_layout()
+    plt.savefig("/mnt/user-data/outputs/psd_check.png",
+                dpi=150, bbox_inches="tight", facecolor=fig.get_facecolor())
+    print("Saved → psd_check.png")
+    return fig
+
+
+def _style_cbar(cb):
+    cb.ax.yaxis.set_tick_params(color="#8b949e")
+    plt.setp(cb.ax.yaxis.get_ticklabels(), color="#8b949e")
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# SAVE
+# ──────────────────────────────────────────────────────────────────────────────
+
+def save_noise_stack(turb_m, strat_m, total_m, dem,
+                     betas, p0s, Ks, h0s, alphas,
+                     outpath="/mnt/user-data/outputs/tropo_noise_stack.npz"):
+    np.savez_compressed(
+        outpath,
+        dem        = dem,
+        turb_m     = turb_m,
+        strat_m    = strat_m,
+        total_m    = total_m,
+        turb_cm    = metres_to_cm(turb_m),
+        strat_cm   = metres_to_cm(strat_m),
+        total_cm   = metres_to_cm(total_m),
+        # per-date sampled params (useful for conditional training)
+        betas      = betas,
+        p0s        = p0s,
+        Ks         = Ks,
+        h0s        = h0s,
+        alphas     = alphas,
+        resolution = np.float32(RESOLUTION),
+        wavelength = np.float32(WAVELENGTH),
+    )
+    print(f"Saved noise stack → {outpath}")
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# MAIN
+# ──────────────────────────────────────────────────────────────────────────────
+
+def main(seed=SEED):
+    rng = np.random.default_rng(seed)
+
+    print("=" * 60)
+    print("  Synthetic Tropospheric Noise Generator  (randomised)")
+    print(f"  Shape: {SHAPE}  |  Resolution: {RESOLUTION} m  |  Dates: {N_DATES}")
+    print(f"  Master seed: {seed}")
+    print("=" * 60)
+
+    dem = make_synthetic_dem(SHAPE, rng=rng)
+    print(f"[dem] elevation range: [{dem.min():.0f}, {dem.max():.0f}] m")
+
+    turb_m, betas, p0s = generate_turbulence(
+        SHAPE, N_DATES, RESOLUTION, rng, freq0=FREQ0
+    )
+
+    strat_rad, Ks, h0s, alphas = generate_stratified(dem, N_DATES, rng)
+    strat_m = rad_to_metres(strat_rad, WAVELENGTH)
+
+    total_m = turb_m + strat_m
+
+    turb_cm  = metres_to_cm(turb_m)
+    strat_cm = metres_to_cm(strat_m)
+    total_cm = metres_to_cm(total_m)
+
+    print(f"\nSummary (cm):")
+    print(f"  Turbulent   σ={turb_cm.std():.3f}  "
+          f"range [{turb_cm.min():.2f}, {turb_cm.max():.2f}]")
+    print(f"  Stratified  σ={strat_cm.std():.3f}  "
+          f"range [{strat_cm.min():.2f}, {strat_cm.max():.2f}]")
+    print(f"  Total       σ={total_cm.std():.3f}  "
+          f"range [{total_cm.min():.2f}, {total_cm.max():.2f}]")
+
+    igrams_m, tbas = form_interferograms(total_m, repeat_days=12)
+    print(f"\n[igrams] {igrams_m.shape[0]} interferograms  "
+          f"(Δt = {tbas[0]} days each)")
+
+    plot_noise_components(dem, turb_cm, strat_cm, total_cm,
+                          betas, p0s, Ks, alphas, n_show=3)
+    plot_param_distributions(betas, p0s, Ks, alphas)
+    plot_psd_check(turb_m, betas, p0s, RESOLUTION)
+
+    save_noise_stack(turb_m, strat_m, total_m, dem,
+                     betas, p0s, Ks, h0s, alphas)
+
+    print("\nDone. To combine with deformation:")
+    print("  data = np.load('tropo_noise_stack.npz')")
+    print("  igram = data['total_cm'] + defo_cm    # (N, H, W)")
+    return dem, turb_cm, strat_cm, total_cm, igrams_m, betas, p0s, Ks, alphas
+
+
+if __name__ == "__main__":
+    results = main()
+    plt.show()
