@@ -1,8 +1,5 @@
 """
-tropo_noise_generator.py
 ========================
-Standalone synthetic tropospheric noise generator for InSAR ML training data.
-
 Generates two components of tropospheric noise:
   1. Turbulent  – isotropic fractal noise via power-law PSD (troposim.turbulence)
   2. Stratified – elevation-correlated delay via power-law DEM scaling (troposim.stratified)
@@ -13,14 +10,14 @@ set contains diverse noise realisations (important for generalisation).
 Deformation signal is intentionally NOT added here; plug it in later via:
     total_igram = tropo_noise + defo_signal
 
-Author: adapted from troposim library by Scott Staniewicz
+Adapted from troposim library by Scott Staniewicz
 """
 
 import numpy as np
 import matplotlib.pyplot as plt
 import matplotlib.gridspec as gridspec
 from matplotlib.colors import TwoSlopeNorm
-
+!pip install troposim
 # ──────────────────────────────────────────────────────────────────────────────
 # CONFIGURATION
 # ──────────────────────────────────────────────────────────────────────────────
@@ -28,7 +25,7 @@ from matplotlib.colors import TwoSlopeNorm
 SHAPE       = (300, 300)
 RESOLUTION  = 80.0              # metres per pixel (Sentinel-1 IW multilooked)
 N_DATES     = 9
-SEED        = 41                # master seed; set None for fully random runs
+SEED        = 43                # master seed; set None for fully random runs
 
 # ── Turbulence PSD priors ─────────────────────────────────────────────────────
 # beta drawn per date from Uniform(BETA_MIN, BETA_MAX)
@@ -39,8 +36,8 @@ BETA_MAX   = 3.3
 
 # p0 (PSD amplitude at freq0) drawn from LogNormal so it's always positive
 # LogNormal(mu, sigma) in log-space → mean ≈ exp(mu + sigma²/2)
-P0_LOG_MU  = np.log(10.0)      # centres around p0 ≈ 10 m²/(cycle/m)²
-P0_LOG_SIG = 0.6               # ±1 order of magnitude spread
+P0_LOG_MU  = np.log(1500.0)      # centres around p0 ≈ 10 m²/(cycle/m)²
+P0_LOG_SIG = 0.8               # ±1 order of magnitude spread
 
 FREQ0 = 1e-4                   # reference spatial frequency [cycle/m]
 
@@ -104,20 +101,79 @@ def sample_stratified_params(n, rng):
 # SYNTHETIC DEM
 # ──────────────────────────────────────────────────────────────────────────────
 
-def make_synthetic_dem(shape, base_elev=1200.0, relief=400.0, rng=None):
+def make_synthetic_dem(shape, resolution=RESOLUTION, base_elev=1050.0, relief=350.0,
+                        beta=2.1, add_escarpment=True, add_sinkholes=True, rng=None):
     """
-    Smooth low-frequency DEM + small noise.
-    Delaware Basin: ~900–1500 m, modest relief.
-    Replace with: import rasterio; dem = rasterio.open("dem.tif").read(1)
+    Realistic synthetic DEM proxy for the Delaware Basin (West Texas).
+
+    Structure:
+      - regional basin tilt (gentle NE-SW dip, ~real dip direction)
+      - escarpment on one edge (Capitan Reef / Guadalupe Mtns front proxy):
+        sharp ~300-600 m rise over a few km
+      - fractal roughness via power-law PSD spectral synthesis (beta≈2.0-2.3,
+        matches real terrain fractal statistics; troposim's turbulence uses
+        the same spectral approach)
+      - optional karst sinkhole depressions (Wink Sink-style features,
+        relevant since these areas show real subsidence in InSAR)
+
+    Parameters
+    ----------
+    resolution : float
+        metres/pixel — controls physical wavelength of the fractal roughness
+    base_elev : float
+        basin floor elevation [m] (Delaware Basin floor ≈ 900-1100 m)
+    relief : float
+        total vertical range budget [m] across tilt+escarpment+roughness
+    beta : float
+        PSD slope of fractal roughness (real topography ≈ 1.8-2.3)
     """
     if rng is None:
         rng = np.random.default_rng()
-    rows, cols = shape
-    y = np.linspace(0, 1, rows)[:, None]
-    x = np.linspace(0, 1, cols)[None, :]
-    smooth = base_elev + relief * (0.4 * np.sin(np.pi * y) + 0.3 * np.cos(np.pi * x))
-    noise  = rng.standard_normal(shape) * (relief * 0.05)
-    return (smooth + noise).astype(np.float32)
+    ny, nx = shape
+
+    # ---- 1. regional tilt: basin rises gently to the NW toward the shelf margin
+    y = np.linspace(0, 1, ny)[:, None]
+    x = np.linspace(0, 1, nx)[None, :]
+    tilt = 0.25 * relief * (0.6 * y + 0.4 * x)          # ~90 m gentle regional dip
+
+    # ---- 2. escarpment: steep reef-front ramp near one edge (sigmoid)
+    escarp = np.zeros(shape, dtype=np.float32)
+    if add_escarpment:
+        edge_pos   = 0.15                                # ramp centre (fraction of width)
+        ramp_width = 0.04                                # steepness
+        amp        = 0.55 * relief                       # ~190 m step
+        escarp = amp / (1 + np.exp(-(x - edge_pos) / ramp_width))
+        escarp = np.broadcast_to(escarp, shape)
+
+    # ---- 3. fractal roughness via power-law spectral synthesis
+    fy = np.fft.fftfreq(ny, d=resolution)[:, None]
+    fx = np.fft.fftfreq(nx, d=resolution)[None, :]
+    freq = np.sqrt(fy**2 + fx**2)
+    freq[0, 0] = freq[0, 1] if nx > 1 else 1e-6          # avoid div/0 at DC
+    amp_spec = freq ** (-beta / 2.0)
+    amp_spec[0, 0] = 0.0
+    phase = rng.uniform(0, 2 * np.pi, size=shape)
+    spectrum = amp_spec * (np.cos(phase) + 1j * np.sin(phase))
+    rough = np.fft.ifft2(spectrum).real
+    rough = (rough - rough.mean()) / rough.std()
+    rough *= 0.20 * relief                               # small-scale dissection amplitude
+
+    dem = (base_elev + tilt + escarp + rough).astype(np.float32)
+
+    # ---- 4. karst sinkhole depressions (optional, e.g. Wink Sink analogues)
+    if add_sinkholes:
+        n_sinks = rng.integers(2, 5)
+        for _ in range(n_sinks):
+            cy = rng.uniform(0.2, 0.8) * ny
+            cx = rng.uniform(0.2, 0.8) * nx
+            r  = rng.uniform(3, 9)                       # pixel radius
+            depth = rng.uniform(15, 60)                  # metres
+            yy, xx = np.mgrid[0:ny, 0:nx]
+            d2 = (yy - cy) ** 2 + (xx - cx) ** 2
+            pit = -depth * np.exp(-d2 / (2 * r ** 2))
+            dem += pit.astype(np.float32)
+
+    return dem
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -222,6 +278,21 @@ def form_interferograms(stack_m, repeat_days=12):
     return igrams, t_baselines
 
 
+# ── DECORRELATION NOISE ───────────────────────────────────────────
+from troposim import decorrelation
+
+def generate_decorrelation(shape, n_dates, rng, coherence_range=(0.85, 0.95), looks=20):
+    """
+    Small decorrelation noise — high coherence = realistic Sentinel-1.
+    coherence close to 1.0 = almost no noise
+    looks=20 = multilooked IW SLC
+    """
+    coh = rng.uniform(coherence_range[0], coherence_range[1], size=(n_dates, *shape))
+    noise = decorrelation.simulate(coherence=coh, looks=looks)
+    print(f"[decorrelation] σ={noise.std():.4f} rad  range [{noise.min():.3f}, {noise.max():.3f}] rad")
+    return noise.astype(np.float32)
+
+
 # ──────────────────────────────────────────────────────────────────────────────
 # VISUALISATION
 # ──────────────────────────────────────────────────────────────────────────────
@@ -291,7 +362,7 @@ def plot_noise_components(dem, turb_cm, strat_cm, total_cm,
                  f"p0 ~ LogN(μ={P0_LOG_MU:.1f}, σ={P0_LOG_SIG})   "
                  f"K ~ Laplace(0, {K_SCALE:.0e})",
                  color="#8b949e", fontsize=9, y=1.01)
-    plt.savefig("/mnt/user-data/outputs/tropo_noise.png",
+    plt.savefig("tropo_noise.png",
                 dpi=150, bbox_inches="tight", facecolor=fig.get_facecolor())
     print("Saved → tropo_noise.png")
     return fig
@@ -321,7 +392,7 @@ def plot_param_distributions(betas, p0s, Ks, alphas):
     fig.suptitle(f"Sampled parameter distributions  (N={len(betas)} dates)",
                  color="#e6edf3", fontsize=11, fontweight="bold")
     plt.tight_layout()
-    plt.savefig("/mnt/user-data/outputs/param_distributions.png",
+    plt.savefig("param_distributions.png",
                 dpi=150, bbox_inches="tight", facecolor=fig.get_facecolor())
     print("Saved → param_distributions.png")
     return fig
@@ -356,7 +427,7 @@ def plot_psd_check(turb_m, betas, p0s, resolution, freq0=FREQ0):
         ax.yaxis.label.set_color("#8b949e")
     axes[1].legend(facecolor="#161b22", labelcolor="#e6edf3", fontsize=8)
     plt.tight_layout()
-    plt.savefig("/mnt/user-data/outputs/psd_check.png",
+    plt.savefig("psd_check.png",
                 dpi=150, bbox_inches="tight", facecolor=fig.get_facecolor())
     print("Saved → psd_check.png")
     return fig
@@ -373,7 +444,7 @@ def _style_cbar(cb):
 
 def save_noise_stack(turb_m, strat_m, total_m, dem,
                      betas, p0s, Ks, h0s, alphas,
-                     outpath="/mnt/user-data/outputs/tropo_noise_stack.npz"):
+                     outpath="tropo_noise_stack.npz"):
     np.savez_compressed(
         outpath,
         dem        = dem,
@@ -418,7 +489,10 @@ def main(seed=SEED):
     strat_rad, Ks, h0s, alphas = generate_stratified(dem, N_DATES, rng)
     strat_m = rad_to_metres(strat_rad, WAVELENGTH)
 
-    total_m = turb_m + strat_m
+    decor_rad = generate_decorrelation(SHAPE, N_DATES, rng)
+    decor_m   = rad_to_metres(decor_rad, WAVELENGTH)
+
+    total_m = turb_m + strat_m + decor_m
 
     turb_cm  = metres_to_cm(turb_m)
     strat_cm = metres_to_cm(strat_m)
